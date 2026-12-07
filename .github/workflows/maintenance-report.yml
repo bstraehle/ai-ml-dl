@@ -28,7 +28,7 @@ jobs:
       - name: Check links
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
         with:
-          args: --no-progress --config lychee.toml --exclude '^https?://([a-z0-9-]+\.)*deeplearning\.ai(/|$)' './**/*.md'
+          args: --no-progress --config lychee.toml --exclude '^https?://([a-z0-9-]+\.)*deeplearning\.ai(/|$)' --exclude '^https?://([a-z0-9-]+\.)*youtube\.com(/|$)' './**/*.md'
           output: lychee/out.md
           fail: false
 
@@ -46,7 +46,7 @@ jobs:
             echo
             echo "## Links"
             echo
-            echo "deeplearning.ai blocks GitHub runners, so its links are skipped here. Check them locally with \`lychee --config lychee.toml './**/*.md'\`."
+            echo "deeplearning.ai and YouTube block GitHub runners (YouTube answers with HTTP/2 protocol errors), so their links are skipped here. Check them locally with \`lychee --config lychee.toml './**/*.md'\`."
             echo
             sed -E 's/^(#+)/\1##/' lychee/out.md 2>/dev/null || echo "The link check produced no report; see the run log."
           } | head -c 60000 > report.md

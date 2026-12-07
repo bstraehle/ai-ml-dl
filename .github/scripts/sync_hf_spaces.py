@@ -59,18 +59,34 @@ def skip_reason(space_id, f):
     return None
 
 
+def link_skipped(data, space_id, left_out):
+    """Relative links to files the mirror leaves out (e.g. videos over 5 MB) point at the Space instead."""
+    text = data.decode("utf-8", errors="replace")
+    for p in left_out:
+        url = f"https://huggingface.co/spaces/{space_id}/resolve/main/{quote(p)}"
+        for a, b in ((f'href="{p}"', f'href="{url}"'), (f'src="{p}"', f'src="{url}"'), (f"]({p})", f"]({url})")):
+            text = text.replace(a, b)
+    return text.encode("utf-8")
+
+
 def sync_space(space, dest, dry_run):
     name = space["id"].split("/", 1)[1]
     target = dest / name
     kept, skipped, changed = set(), [], 0
-    for f in space_files(space["id"], space["sha"]):
+    files = space_files(space["id"], space["sha"])
+    for f in files:
         reason = skip_reason(space["id"], f)
         if reason:
             skipped.append((f["path"], reason))
+    left_out = {p for p, _ in skipped}
+    for f in files:
+        if f["path"] in left_out:
             continue
         kept.add(f["path"])
         path = target / f["path"]
         data = get(f"{HUB}/spaces/{space['id']}/resolve/{space['sha']}/{quote(f['path'])}")
+        if f["path"].lower().endswith(".md"):
+            data = link_skipped(data, space["id"], left_out)
         if not path.exists() or unify(path.read_bytes()) != unify(data):
             changed += 1
             if not dry_run:

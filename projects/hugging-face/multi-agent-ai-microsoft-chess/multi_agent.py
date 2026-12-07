@@ -1,107 +1,133 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Annotated
 
 import chess
-import chess.svg
 from agent_framework import Agent, FunctionInvocationConfiguration, tool
+from agent_framework.anthropic import AnthropicClient
 from agent_framework.openai import OpenAIChatClient
 from pydantic import Field
 
-MAX_ATTEMPTS = 3  # per move, if a player doesn't call make_move
-MAX_TOOL_ITERATIONS = 10
-BOARD_SIZE = 600
+from game import Commentator, Game, color_name
 
-INSTRUCTIONS = (
-    "You are a chess Grandmaster and you play as {color}. "
-    "First call get_legal_moves() to get a list of legal moves. "
-    "Then study the returned moves and call make_move(move) to make the best move. "
-    "Finally analyze the move: **Analysis:** move in UCI format, emoji of piece, unordered list of 3 items."
+MAX_ATTEMPTS = 3  # per agent and move, if the agent doesn't call propose_move or make_move
+MAX_TOOL_ITERATIONS = 15
+# Anthropic requires max_tokens and the Anthropic client defaults to 1,024; much higher needs streaming
+ANTHROPIC_MAX_TOKENS = 16_000
+
+SHARED = (
+    "Each turn you get the current position: the moves so far, the last move, the position in FEN, a board "
+    "diagram, your pieces in danger, and the opponent's checks. get_legal_moves() lists the legal moves in standard "
+    "algebraic notation (SAN) with tactical notes and warnings, and preview_move(move) shows the opponent's captures "
+    "and checks in reply to a candidate move and its tactical warnings: whether it allows checkmate in one or puts "
+    "pieces in danger that are worth more than what it captures. Before choosing, check what your opponent threatens "
+    "and look for captures, checks, and threats of your own."
+)
+STRATEGIST_INSTRUCTIONS = (
+    "You are the {color} Strategist, a chess Grandmaster playing {color}. " + SHARED + " "
+    "Find the best move, then call propose_move(move, reason) with a one-sentence reason. Your Tactician checks the "
+    "move for tactical mistakes and plays it."
+)
+TACTICIAN_INSTRUCTIONS = (
+    "You are the {color} Tactician, a chess Grandmaster playing {color}. " + SHARED + " "
+    "You get the Strategist's proposed move and its tactical warnings. Play the proposal unless it has warnings; "
+    "preferring a different move isn't a reason to change it. If it has warnings, find a better move without "
+    "warnings and check it with preview_move(). Then call make_move(move, analysis) with the move and exactly 3 "
+    "short points explaining it."
 )
 
 
-class Game:
-    def __init__(self):
-        self.board = chess.Board()
-        self.last_move: chess.Move | None = None
+def create_tools(game: Game) -> dict:
+    def get_legal_moves() -> str:
+        return game.legal_moves()
 
-    def get_legal_moves(self) -> str:
-        return "Legal moves are: " + ",".join(str(move) for move in self.board.legal_moves) + "."
+    def preview_move(move: Annotated[str, Field(description="A legal move in SAN, e.g. Nf3.")]) -> str:
+        return game.preview(move)
 
-    def make_move(self, move: Annotated[str, Field(description="A move in UCI format, e.g. e2e4.")]) -> str:
-        try:
-            parsed = chess.Move.from_uci(move.strip())
-        except ValueError:
-            return f"Invalid move {move!r}: use UCI format, e.g. e2e4."
-        if self.last_move is not None:
-            return "You already made your move this turn."
-        if parsed not in self.board.legal_moves:
-            return f"Illegal move {move}. Call get_legal_moves() and pick one of those."
-        self.board.push(parsed)
-        self.last_move = parsed
-        piece = self.board.piece_at(parsed.to_square)
-        name = chess.piece_name(piece.piece_type)
-        return (
-            f"Moved {name.capitalize() if piece.color == chess.WHITE else name} ({piece.unicode_symbol()}) "
-            f"from {chess.SQUARE_NAMES[parsed.from_square]} to {chess.SQUARE_NAMES[parsed.to_square]}."
-        )
+    def propose_move(
+        move: Annotated[str, Field(description="A legal move in SAN, e.g. Nf3.")],
+        reason: Annotated[str, Field(description="Why it's the best move, in one sentence.")],
+    ) -> str:
+        return game.propose(move, reason)
 
-    def start_turn(self) -> None:
-        self.last_move = None
+    def make_move(
+        move: Annotated[str, Field(description="A legal move in SAN, e.g. Nf3.")],
+        analysis: Annotated[list[str], Field(description="Exactly 3 short points explaining the move.")],
+    ) -> str:
+        return game.make_move(move, analysis)
 
-    def svg(self) -> str:
-        move = self.last_move
-        return chess.svg.board(
-            self.board,
-            arrows=[(move.from_square, move.to_square)] if move else [],
-            fill={move.from_square: "gray"} if move else {},
-            size=BOARD_SIZE,
-        )
-
-
-def create_player(game: Game, model: str, color: str, openai_api_key: str) -> Agent:
-    client = OpenAIChatClient(
-        model=model,
-        api_key=openai_api_key,
-        function_invocation_configuration=FunctionInvocationConfiguration(max_iterations=MAX_TOOL_ITERATIONS),
-    )
-    return Agent(
-        client=client,
-        name=f"Player {color.capitalize()}",
-        instructions=INSTRUCTIONS.format(color=color),
-        tools=[
-            tool(game.get_legal_moves, name="get_legal_moves", description="Call this tool to get legal moves."),
-            tool(game.make_move, name="make_move", description="Call this tool to make a move."),
-        ],
-    )
-
-
-async def play(openai_api_key: str, llm_white: str, llm_black: str, num_moves: int) -> AsyncIterator[str]:
-    """Play num_moves half-moves between two LLM players, yielding each move as Markdown with an SVG board."""
-    game = Game()
-    players = {
-        chess.WHITE: create_player(game, llm_white, "white", openai_api_key),
-        chess.BLACK: create_player(game, llm_black, "black", openai_api_key),
+    descriptions = {
+        get_legal_moves: "Call this tool to get the legal moves with tactical notes.",
+        preview_move: "Call this tool to see the opponent's captures and checks in reply to a candidate move.",
+        propose_move: "Call this tool to propose a move to the Tactician.",
+        make_move: "Call this tool to make a move with its analysis.",
     }
-    sessions = {color: player.create_session() for color, player in players.items()}
-    opponent_analysis = ""
+    return {func.__name__: tool(func, name=func.__name__, description=text) for func, text in descriptions.items()}
 
-    for number in range(1, num_moves + 1):
-        if game.board.is_game_over():
-            yield f"**Game over:** {game.board.result()} ({game.board.outcome().termination.name.replace('_', ' ').lower()})\n\n"
-            return
 
-        color = game.board.turn
-        player = players[color]
-        game.start_turn()
-        prompt = "Let's play chess! Make your move." if number == 1 else f"Your opponent played. {opponent_analysis}\nMake your move."
+async def run_agent(agent: Agent, prompt: str, done: Callable[[], bool], reminder: str) -> bool:
+    """Run the agent with a fresh session until done() or MAX_ATTEMPTS, and return done()."""
+    session = agent.create_session()  # one per turn, so retries see the turn's earlier attempts
+    for _ in range(MAX_ATTEMPTS):
+        await agent.run(prompt, session=session)
+        if done():
+            return True
+        prompt = reminder
+    return False
 
-        for _ in range(MAX_ATTEMPTS):
-            response = await player.run(prompt, session=sessions[color])
-            if game.last_move is not None:
+
+async def play(
+    openai_api_key: str,
+    anthropic_api_key: str,
+    llm_white: str,
+    llm_black: str,
+    num_moves: int,
+    reasoning_white: str | None = None,
+    reasoning_black: str | None = None,
+) -> AsyncIterator[str]:
+    """Play num_moves half-moves, yielding each move as Markdown with an SVG board. White uses an OpenAI model and
+    Black an Anthropic model. Each side has a Strategist that proposes a move and a Tactician that checks it and
+    plays it. Each turn the agents get the current position, so they don't need the conversation history."""
+    game = Game()
+    tools = create_tools(game)
+    configuration = FunctionInvocationConfiguration(max_iterations=MAX_TOOL_ITERATIONS)
+    clients = {
+        chess.WHITE: (
+            OpenAIChatClient(model=llm_white, api_key=openai_api_key, function_invocation_configuration=configuration),
+            {"reasoning": {"effort": reasoning_white}} if reasoning_white else {},
+        ),
+        chess.BLACK: (
+            AnthropicClient(model=llm_black, api_key=anthropic_api_key, function_invocation_configuration=configuration),
+            {"max_tokens": ANTHROPIC_MAX_TOKENS} | ({"output_config": {"effort": reasoning_black}} if reasoning_black else {}),
+        ),
+    }
+    sides = {}
+    for color, (client, options) in clients.items():
+        name = color_name(color)
+        sides[color] = (
+            Agent(client=client, name=f"{name} Strategist", instructions=STRATEGIST_INSTRUCTIONS.format(color=name),
+                  tools=[tools["get_legal_moves"], tools["preview_move"], tools["propose_move"]],
+                  default_options=options or None),
+            Agent(client=client, name=f"{name} Tactician", instructions=TACTICIAN_INSTRUCTIONS.format(color=name),
+                  tools=[tools["get_legal_moves"], tools["preview_move"], tools["make_move"]],
+                  default_options=options or None),
+        )
+
+    async with Commentator(game.board) as commentator:
+        for number in range(1, num_moves + 1):
+            if game.board.is_game_over():
                 break
-            prompt = "You didn't make a move. Call get_legal_moves(), then make_move(move)."
-        else:
-            raise RuntimeError(f"{player.name} didn't make a move after {MAX_ATTEMPTS} attempts.")
+            strategist, tactician = sides[game.board.turn]
+            game.start_turn()
+            position = game.position()
 
-        opponent_analysis = response.text
-        yield f"**{player.name}, Move {number}**\n{response.text}\n{game.svg()}\n\n"
+            await run_agent(strategist, f"{position}\nPropose your move.", lambda: game.proposal is not None,
+                            "You didn't propose a move. Call propose_move(move, reason).")
+            if not await run_agent(tactician, f"{position}\n{game.proposal_brief()}\nMake your move.",
+                                   lambda: game.last_move is not None,
+                                   "You didn't make a move. Call make_move(move, analysis).") and not game.play_proposal():
+                raise RuntimeError(f"{tactician.name} didn't make a move after {MAX_ATTEMPTS} attempts.")
+
+            yield game.markdown(number, await commentator.comment())
+
+        if ending := "\n".join(filter(None, [game.board.is_game_over() and game.game_over(), commentator.summary()])):
+            yield ending + "\n\n"

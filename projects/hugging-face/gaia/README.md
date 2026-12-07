@@ -19,11 +19,11 @@ tags:
 
 Prototype **multi-agent AI platform** with high autonomy, including code generation & execution, browser automation, and multi-modal reasoning. The system can solve <a href="https://arxiv.org/pdf/2311.12983">GAIA Benchmark</a> Level 1, 2, and 3 problems as well as <a href="https://arxiv.org/pdf/2501.14249">Humanity's Last Exam</a> problems.
 
-<a href="https://bstraehle.s3.us-west-2.amazonaws.com/demo.mp4">Demo Video</a>
+<a href="https://huggingface.co/spaces/bstraehle/gaia/resolve/main/demo.mp4">Demo Video</a>
 
 ## Architecture
 
-<video controls src="https://bstraehle.s3.us-west-2.amazonaws.com/gaia.mp4"></video>
+<video controls src="https://huggingface.co/spaces/bstraehle/gaia/resolve/main/gaia.mp4"></video>
 
 ## Stack
 
