@@ -1,5 +1,7 @@
+agent-framework-anthropic==1.0.0b261112
 agent-framework-core==1.26.0
 agent-framework-openai==1.18.2
+anthropic==2.8.0
 chess==1.11.2
 gradio[mcp]==6.32.0
 openai==3.49.0
