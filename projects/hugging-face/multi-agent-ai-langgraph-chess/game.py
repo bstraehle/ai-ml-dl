@@ -3,6 +3,7 @@ import html
 import logging
 import math
 import shutil
+import threading
 from collections import Counter
 from typing import NamedTuple
 
@@ -64,6 +65,9 @@ class Proposal(NamedTuple):
 
 class Game:
     def __init__(self):
+        # Agents can call several tools at once; python-chess's san() and push() change the live board, so all
+        # board access goes through this lock and read-only tools work on a copy.
+        self.lock = threading.RLock()
         self.board = chess.Board()
         self.last_move: chess.Move | None = None
         self.last_move_san = ""  # with the move number, e.g. 9...Nf6
@@ -85,12 +89,15 @@ class Game:
 
     def parse(self, move: str) -> chess.Move | None:
         """Return the legal move for SAN or UCI input, or None if it's invalid or illegal."""
-        for parse in (self.board.parse_san, self.board.parse_uci):
-            try:
-                return parse(move.strip())
-            except ValueError:
-                continue
-        return None
+        with self.lock:
+            for parse in (self.board.parse_san, self.board.parse_uci):
+                try:
+                    parsed = parse(move.strip())
+                except ValueError:
+                    continue
+                # "--" and "0000" parse as the null move, which passes the turn: not a legal chess move
+                return parsed if parsed else None
+            return None
 
     def warnings(self, move: chess.Move) -> list[str]:
         """Return tactical warnings for a legal move: it allows checkmate in one, or it puts pieces in danger that are
@@ -169,11 +176,15 @@ class Game:
 
     def preview(self, move: str) -> str:
         """Describe the position after a candidate move and the opponent's captures and checks in reply."""
+        with self.lock:
+            return self._preview(move)
+
+    def _preview(self, move: str) -> str:
         parsed = self.parse(move)
         if parsed is None:
             return f"Illegal move {move!r}. Call get_legal_moves() and pick one of those."
-        san, mover = self.board.san(parsed), self.board.turn
         board = self.board.copy(stack=False)
+        san, mover = board.san(parsed), board.turn
         board.push(parsed)
         lines = [f"After {san}:", f"Position (FEN): {board.fen()}", f"Board:\n{self.diagram(board)}"]
         if board.is_checkmate():
@@ -195,6 +206,10 @@ class Game:
         ])
 
     def propose(self, move: str, reason: str) -> str:
+        with self.lock:
+            return self._propose(move, reason)
+
+    def _propose(self, move: str, reason: str) -> str:
         parsed = self.parse(move)
         if parsed is None:
             return f"Illegal move {move!r}. Call get_legal_moves() and pick one of those."
@@ -211,6 +226,10 @@ class Game:
         )
 
     def make_move(self, move: str, analysis: list[str]) -> str:
+        with self.lock:
+            return self._make_move(move, analysis)
+
+    def _make_move(self, move: str, analysis: list[str]) -> str:
         if self.last_move is not None:
             return "You already made your move this turn."
         parsed = self.parse(move)
