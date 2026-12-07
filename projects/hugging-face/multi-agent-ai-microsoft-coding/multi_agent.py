@@ -17,7 +17,6 @@ from pydantic import Field
 
 MAX_ROUNDS = 3  # Code Writer -> Code Reviewer rounds before giving up
 MAX_TOOL_ITERATIONS = 10
-MAX_PAUSE_CONTINUATIONS = 3  # Anthropic pauses long server-side code execution turns
 WRITER_MAX_TOKENS = 16_000  # Anthropic requires max_tokens; the Anthropic client defaults to 1,024
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 SERVER_TOOL_ID_PREFIX = "srvtoolu_"  # Anthropic's ID prefix for server tool calls and results, e.g. code execution
@@ -136,6 +135,25 @@ def code_execution_markdown(content: Content) -> str | None:
     return f"```\n{logs}\n```" if logs else None
 
 
+class PauseReplayAnthropicClient(AnthropicClient):
+    """Continues a paused turn (stop_reason pause_turn) the way Anthropic requires: by sending its response back
+    unchanged, code execution blocks included, without a new user turn. The stock client only replays text and
+    some server tool blocks, and otherwise returns the paused response."""
+
+    def _append_pause_turn_messages_for_anthropic(self, run_options, messages, request_state) -> bool:
+        blocks = []
+        for message in messages:
+            for content in message.contents:
+                raw = content.raw_representation
+                if not hasattr(raw, "model_dump"):
+                    return super()._append_pause_turn_messages_for_anthropic(run_options, messages, request_state)
+                blocks.append(raw.model_dump(exclude_none=True))
+        if not blocks:
+            return False
+        run_options["messages"].append({"role": "assistant", "content": blocks})
+        return True
+
+
 class CodeExecutionMiddleware(ChatMiddleware):
     """Keeps the Code Writer in one Anthropic code execution container, so files persist across requests and rounds,
     and passes earlier code execution calls and results back to Claude as text, since the Anthropic client can't
@@ -233,7 +251,7 @@ async def run_multi_agent(
     approved, and return Markdown with the final images followed by the conversation."""
     anthropic = AsyncAnthropic(api_key=anthropic_api_key)
     code_execution = CodeExecutionMiddleware()
-    writer_client = AnthropicClient(
+    writer_client = PauseReplayAnthropicClient(
         model=writer_model,
         anthropic_client=anthropic,
         middleware=[code_execution],
@@ -257,13 +275,13 @@ async def run_multi_agent(
     images, transcript = {}, []
     writer_prompt = task
     for _ in range(MAX_ROUNDS):
+        # the client continues paused turns itself (PauseReplayAnthropicClient); a new "Continue." user turn
+        # would lose the paused code execution
         responses = [await writer.run(writer_prompt, session=writer_session)]
-        for _ in range(MAX_PAUSE_CONTINUATIONS):
-            if not code_execution.paused:
-                break
-            responses.append(await writer.run("Continue.", session=writer_session))
         sections, work, round_images = await render_writer(responses, anthropic)
         transcript += sections
+        if code_execution.paused:
+            transcript.append("*Anthropic paused the Code Writer's turn more often than the client continues it.*")
         images = round_images or images  # show the latest version of the plots
 
         review_input = "\n\n".join([f"Task: {task}", "Code Writer's work:", *work])
